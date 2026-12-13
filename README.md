@@ -39,6 +39,42 @@ ANG:<角度度>,DIST:<距离cm,4位小数>,LEVEL:<危险等级>
 | `ALM_ON` | 开报警 |
 | `ALM_OFF` | 关报警并立即关蜂鸣器 |
 
+## 系统流程图
+
+App 与固件交互流程。
+
+```mermaid
+flowchart TD
+    Start([开始]) --> Init[系统初始化<br/>STM32 + 安卓 App]
+    Init --> BtConn{蓝牙 SPP<br/>连接成功？}
+    BtConn -->|否| WaitConn[连接页扫描 / 重连上次设备]
+    WaitConn --> BtConn
+    BtConn -->|是| Mode{当前模式？}
+    Mode -->|雷达模式 MODE:RADAR| Scan[舵机 0–180° 逐度扫描]
+    Mode -->|手动模式 MODE:MANUAL| Manual[停在当前角度<br/>滑杆 ANG:0–180 平滑跟随]
+    Scan --> Measure[激光测距采样<br/>单次约 20–30ms]
+    Manual --> Measure
+    Measure --> Timeout{测距超时？}
+    Timeout -->|是| ErrFrame[LEVEL = ERR<br/>DIST = 40.0000 假值]
+    Timeout -->|否| Level[按距离分级<br/>SAFE / CAUTION / WARNING<br/>DANGER … CRITICAL / BLIND]
+    Level --> Alm{报警开关<br/>ALM_ON？}
+    Alm -->|是| Buzz[蜂鸣器分级报警]
+    Alm -->|否| NoBuzz[蜂鸣器关闭<br/>ALM_OFF 立即关]
+    Buzz --> Send[蓝牙发送一帧 每 100ms<br/>ANG:角度,DIST:距离,LEVEL:等级]
+    NoBuzz --> Send
+    ErrFrame --> Send
+    Send --> Parse{App 解析帧<br/>格式正确？}
+    Parse -->|否| LogOnly[仅记串口日志<br/>雷达忽略]
+    Parse -->|是| IsErr{LEVEL = ERR？}
+    IsErr -->|是| NoPlot[假值不画点<br/>读数区灰蓝显示]
+    IsErr -->|否| Plot[雷达图画点 余晖轨迹<br/>按等级着色 报警圈]
+    LogOnly --> Loop{继续运行？}
+    NoPlot --> Loop
+    Plot --> Loop
+    Loop -->|是| Mode
+    Loop -->|否| End([结束 断开蓝牙])
+```
+
 ## 构建
 
 环境：JDK 17、Android SDK（platform 34、build-tools 34.0.0），minSdk 26 / targetSdk 34，AGP 8.5.2，Kotlin 1.9.24，Gradle 8.7。
