@@ -1,0 +1,23 @@
+# Android / Gradle
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# APK / AAB 产物
+*.apk
+*.aab
+
+# 密钥与签名（绝不入库）
+*.jks
+*.keystore
+keystore.properties
+
+# 系统文件
+.DS_Store
+Thumbs.db
