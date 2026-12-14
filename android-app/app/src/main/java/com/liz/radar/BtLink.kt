@@ -7,6 +7,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
+import java.util.concurrent.LinkedBlockingQueue
 import kotlin.concurrent.thread
 
 /**
@@ -15,7 +16,7 @@ import kotlin.concurrent.thread
  */
 class BtLink(
     private val onState: (State, String) -> Unit,
-    private val onLine: (ByteArray) -> Unit,
+    private val onBytes: (ByteArray) -> Unit,
 ) {
     enum class State { DISCONNECTED, CONNECTING, CONNECTED }
 
@@ -34,6 +35,7 @@ class BtLink(
     private var input: InputStream? = null
     private var output: OutputStream? = null
     @Volatile private var running = false
+    private val sendQueue = LinkedBlockingQueue<Pair<ByteArray, (Boolean) -> Unit>>()
 
     fun connect(adapter: BluetoothAdapter, device: BluetoothDevice) {
         disconnect(silent = true)
@@ -67,6 +69,7 @@ class BtLink(
                 wasConnected = true
                 state = State.CONNECTED
                 onState(state, "已连接 $deviceName")
+                startWriter(gen)
                 readLoop()
             } catch (e: Exception) {
                 // fall through to reconnect handling
@@ -91,56 +94,54 @@ class BtLink(
         }
     }
 
-    /** Reader: split stream into lines on \n, strip trailing \r. */
+    /** Reader: hand raw chunks to the UI; line splitting happens there. */
     private fun readLoop() {
         val buf = ByteArray(1024)
-        val line = ArrayList<Byte>(128)
         try {
             while (running) {
                 val n = input?.read(buf) ?: -1
                 if (n < 0) break
-                for (i in 0 until n) {
-                    val b = buf[i]
-                    if (b == '\n'.code.toByte()) {
-                        var bytes = line.toByteArray()
-                        if (bytes.isNotEmpty() && bytes[bytes.size - 1] == '\r'.code.toByte()) {
-                            bytes = bytes.copyOf(bytes.size - 1)
-                        }
-                        line.clear()
-                        if (bytes.isNotEmpty()) onLine(bytes)
-                    } else {
-                        line.add(b)
-                        if (line.size > 4096) { // runaway line without terminator: flush
-                            onLine(line.toByteArray())
-                            line.clear()
-                        }
-                    }
-                }
+                if (n > 0) onBytes(buf.copyOf(n))
             }
         } catch (e: IOException) {
             // fall through to disconnect handling below
         }
-        if (running) { // remote closed / read error, not a local disconnect
+        if (running) {
             running = false
-            // cleanup + auto-reconnect handled by attemptConnect after readLoop returns
         }
     }
 
-    /** Returns true if bytes were handed to the socket. */
-    fun send(bytes: ByteArray): Boolean {
-        val out = output ?: return false
-        if (state != State.CONNECTED) return false
-        return try {
-            thread(name = "bt-send") {
+    /** Single writer thread: sends are serialized, result reported truthfully. */
+    private fun startWriter(gen: Int) {
+        thread(name = "bt-writer") {
+            while (gen == generation && running) {
+                val item = try {
+                    sendQueue.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS)
+                } catch (e: InterruptedException) { null } ?: continue
+                val out = output
+                if (out == null || state != State.CONNECTED) {
+                    item.second(false)
+                    continue
+                }
                 try {
-                    out.write(bytes)
+                    out.write(item.first)
                     out.flush()
-                } catch (e: IOException) { /* read loop will report disconnect */ }
+                    item.second(true)
+                } catch (e: IOException) {
+                    item.second(false)
+                    try { socket?.close() } catch (e2: Exception) { /* trigger reconnect */ }
+                }
             }
-            true
-        } catch (e: Exception) {
-            false
         }
+    }
+
+    /** Queue bytes for the writer thread; onResult(false) if not written. */
+    fun send(bytes: ByteArray, onResult: (Boolean) -> Unit = {}) {
+        if (state != State.CONNECTED) {
+            onResult(false)
+            return
+        }
+        sendQueue.offer(bytes to onResult)
     }
 
     fun disconnect(silent: Boolean = false) {
@@ -154,6 +155,10 @@ class BtLink(
     }
 
     private fun cleanup() {
+        while (true) {
+            val pending = sendQueue.poll() ?: break
+            pending.second(false)
+        }
         try { input?.close() } catch (e: Exception) { /* ignore */ }
         try { output?.close() } catch (e: Exception) { /* ignore */ }
         try { socket?.close() } catch (e: Exception) { /* ignore */ }
@@ -168,8 +173,3 @@ class BtLink(
     }
 }
 
-private fun ArrayList<Byte>.toByteArray(): ByteArray {
-    val out = ByteArray(size)
-    for (i in indices) out[i] = this[i]
-    return out
-}

@@ -72,9 +72,34 @@ class MainActivity : Activity() {
     private lateinit var logScroll: ScrollView
     private lateinit var autoScrollBox: CheckBox
     private lateinit var hexBox: CheckBox
-    private lateinit var crlfBox: CheckBox
+    private lateinit var hexSendBox: CheckBox
+    private lateinit var newlineBtn: Button
+    private lateinit var pauseBtn: Button
+    private lateinit var filterBtn: Button
+    private lateinit var counterText: TextView
     private lateinit var sendInput: EditText
+    private lateinit var loopIntervalInput: EditText
+    private lateinit var loopBtn: Button
     private lateinit var shortcutRow: LinearLayout
+    private var newlineMode = 1 // 0 none, 1 CRLF, 2 LF, 3 CR
+    private var logPaused = false
+    private var pausedCount = 0
+    private var logFilter = 0 // 0 all, 1 RX only, 2 TX only
+    private var rxBytesTotal = 0L
+    private var txBytesTotal = 0L
+    private val rxPending = java.io.ByteArrayOutputStream()
+    private var rxFlushScheduled = false
+    private val sendHistory = ArrayList<Pair<String, Boolean>>()
+    private var historyIndex = -1
+    private var loopPayload: ByteArray? = null
+    private var loopIntervalMs = 1000L
+    private val loopRunnable = object : Runnable {
+        override fun run() {
+            val payload = loopPayload ?: return
+            sendBytes(payload)
+            ui.postDelayed(this, loopIntervalMs)
+        }
+    }
 
     // connect page
     private lateinit var connectStatus: TextView
@@ -89,7 +114,7 @@ class MainActivity : Activity() {
 
     private val link = BtLink(
         onState = { state, msg -> ui.post { onLinkState(state, msg) } },
-        onLine = { bytes -> ui.post { onRxLine(bytes) } }
+        onBytes = { bytes -> ui.post { onRxBytes(bytes) } }
     )
 
     // ============================================================ lifecycle
@@ -385,23 +410,62 @@ class MainActivity : Activity() {
         }
         page.addView(logScroll)
 
+        newlineMode = prefs.getInt("newlineMode", if (prefs.getBoolean("crlf", true)) 1 else 0)
+        logFilter = prefs.getInt("logFilter", 0)
+        loadHistory()
+
         val optRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         autoScrollBox = makeCheck("自动滚动", prefs.getBoolean("autoScroll", true))
-        hexBox = makeCheck("十六进制", prefs.getBoolean("hex", false))
-        crlfBox = makeCheck("发送加\\r\\n", prefs.getBoolean("crlf", true))
+        hexBox = makeCheck("hex显示", prefs.getBoolean("hex", false))
+        hexSendBox = makeCheck("hex发送", prefs.getBoolean("hexSend", false))
         autoScrollBox.setOnCheckedChangeListener { _, v -> prefs.edit().putBoolean("autoScroll", v).apply() }
         hexBox.setOnCheckedChangeListener { _, v ->
             prefs.edit().putBoolean("hex", v).apply()
             renderLog()
         }
-        crlfBox.setOnCheckedChangeListener { _, v -> prefs.edit().putBoolean("crlf", v).apply() }
+        hexSendBox.setOnCheckedChangeListener { _, v ->
+            prefs.edit().putBoolean("hexSend", v).apply()
+            sendInput.hint = if (v) "输入 hex，如 41 42 或 0x41,0x42" else "输入要发送的内容"
+        }
         optRow.addView(autoScrollBox)
         optRow.addView(hexBox)
-        optRow.addView(crlfBox)
+        optRow.addView(hexSendBox)
         page.addView(optRow)
+
+        val optRow2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        newlineBtn = makeButton(newlineLabel()) {
+            newlineMode = (newlineMode + 1) % 4
+            prefs.edit().putInt("newlineMode", newlineMode).apply()
+            newlineBtn.text = newlineLabel()
+        }
+        pauseBtn = makeButton("暂停") { togglePause() }
+        filterBtn = makeButton(filterLabel()) {
+            logFilter = (logFilter + 1) % 3
+            prefs.edit().putInt("logFilter", logFilter).apply()
+            filterBtn.text = filterLabel()
+            renderLog()
+        }
+        counterText = TextView(this).apply {
+            text = "收 0 · 发 0"
+            setTextColor(textDim)
+            textSize = 13f
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        listOf(newlineBtn, pauseBtn, filterBtn).forEach {
+            it.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, dp(2), dp(6), dp(2)) }
+            optRow2.addView(it)
+        }
+        optRow2.addView(counterText)
+        page.addView(optRow2)
 
         // shortcut commands
         val shortcutScroll = HorizontalScrollView(this)
@@ -412,20 +476,56 @@ class MainActivity : Activity() {
 
         val sendRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         sendInput = EditText(this).apply {
-            hint = "输入要发送的内容"
+            hint = if (hexSendBox.isChecked) "输入 hex，如 41 42 或 0x41,0x42" else "输入要发送的内容"
             setHintTextColor(textDim)
             setTextColor(textMain)
             background = rounded(panel)
             setPadding(dp(12), dp(10), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                .apply { setMargins(0, 0, dp(8), 0) }
+                .apply { setMargins(0, 0, dp(6), 0) }
         }
         sendRow.addView(sendInput)
-        sendRow.addView(makeButton("发送") {
-            val text = sendInput.text.toString()
-            if (text.isNotEmpty()) sendText(text)
+        sendRow.addView(makeButton("↑") { stepHistory(1) }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, dp(4), 0) }
         })
+        sendRow.addView(makeButton("↓") { stepHistory(-1) }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 0, dp(6), 0) }
+        })
+        sendRow.addView(makeButton("发送") { sendFromInput() })
         page.addView(sendRow)
+
+        val loopRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        loopRow.addView(TextView(this).apply {
+            text = "定时发送 "
+            setTextColor(textDim)
+            textSize = 14f
+        })
+        loopIntervalInput = EditText(this).apply {
+            setText(prefs.getString("loopMs", "1000"))
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setTextColor(textMain)
+            background = rounded(panel)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(dp(90), ViewGroup.LayoutParams.WRAP_CONTENT)
+                .apply { setMargins(0, 0, dp(6), 0) }
+        }
+        loopRow.addView(loopIntervalInput)
+        loopRow.addView(TextView(this).apply {
+            text = "ms "
+            setTextColor(textDim)
+            textSize = 14f
+        })
+        loopBtn = makeButton("开始循环") { toggleLoop() }
+        loopRow.addView(loopBtn)
+        page.addView(loopRow)
 
         val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -433,6 +533,11 @@ class MainActivity : Activity() {
         }
         actionRow.addView(makeButton("清空日志") {
             logEntries.clear()
+            rxBytesTotal = 0
+            txBytesTotal = 0
+            pausedCount = 0
+            updateCounter()
+            updatePauseLabel()
             renderLog()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -525,6 +630,7 @@ class MainActivity : Activity() {
             updateReconnectButton()
             appendLog(isTx = false, bytes = "— 已连接 ${link.deviceName} —".toByteArray(Charsets.UTF_8))
         }
+        if (state != BtLink.State.CONNECTED) stopLoop()
         if (state == BtLink.State.DISCONNECTED) radarView.invalidate()
         updateControlState()
     }
@@ -613,10 +719,44 @@ class MainActivity : Activity() {
 
     // ============================================================ data path
 
-    private fun onRxLine(bytes: ByteArray) {
+    /** Raw RX chunk: split complete lines for log+radar; flush partial after idle. */
+    private fun onRxBytes(bytes: ByteArray) {
+        rxBytesTotal += bytes.size
+        updateCounter()
+        rxPending.write(bytes)
+        val all = rxPending.toByteArray()
+        var start = 0
+        for (i in all.indices) {
+            if (all[i] == '\n'.code.toByte()) {
+                var line = all.copyOfRange(start, i)
+                if (line.isNotEmpty() && line[line.size - 1] == '\r'.code.toByte()) {
+                    line = line.copyOf(line.size - 1)
+                }
+                if (line.isNotEmpty()) handleRxLine(line)
+                start = i + 1
+            }
+        }
+        rxPending.reset()
+        if (start < all.size) {
+            rxPending.write(all, start, all.size - start)
+            if (!rxFlushScheduled) {
+                rxFlushScheduled = true
+                ui.postDelayed({
+                    rxFlushScheduled = false
+                    if (rxPending.size() > 0) {
+                        val partial = rxPending.toByteArray()
+                        rxPending.reset()
+                        handleRxLine(partial)
+                    }
+                }, 150)
+            }
+        }
+    }
+
+    private fun handleRxLine(bytes: ByteArray) {
         appendLog(isTx = false, bytes = bytes)
         val text = String(bytes, Charsets.UTF_8)
-        val m = frameRegex.find(text) ?: return // malformed: log only, radar ignores
+        val m = frameRegex.find(text) ?: return
         val angle = m.groupValues[1].toFloatOrNull() ?: return
         val dist = m.groupValues[2].toFloatOrNull() ?: return
         val level = m.groupValues[3].trim()
@@ -626,17 +766,85 @@ class MainActivity : Activity() {
         if (pages[0].visibility == View.VISIBLE) radarView.invalidate()
     }
 
-    private fun sendText(text: String) {
+    private fun newlineBytes(): ByteArray = when (newlineMode) {
+        1 -> byteArrayOf(0x0D, 0x0A)
+        2 -> byteArrayOf(0x0A)
+        3 -> byteArrayOf(0x0D)
+        else -> ByteArray(0)
+    }
+
+    private fun newlineLabel(): String = "换行:" + when (newlineMode) {
+        1 -> "\\r\\n"; 2 -> "\\n"; 3 -> "\\r"; else -> "无"
+    }
+
+    private fun filterLabel(): String = when (logFilter) {
+        1 -> "只看收"; 2 -> "只看发"; else -> "全部"
+    }
+
+    /** Parse hex input: "41 42", "4142", "0x41,0x42". Null = invalid. */
+    private fun parseHex(input: String): ByteArray? {
+        val tokens = input.trim().split(Regex("[,;\\s]+")).filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return null
+        val sb = StringBuilder()
+        for (tok in tokens) {
+            var s = tok
+            if (s.startsWith("0x") || s.startsWith("0X")) s = s.substring(2)
+            if (s.isEmpty()) return null
+            sb.append(s)
+        }
+        val hex = sb.toString()
+        if (hex.length % 2 != 0) return null
+        if (!hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
+        val out = ByteArray(hex.length / 2)
+        for (i in out.indices) {
+            out[i] = hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+        return out
+    }
+
+    /** Build payload from input per current mode; null (with toast) if invalid. */
+    private fun buildPayload(text: String, hexMode: Boolean): ByteArray? {
+        val body = if (hexMode) {
+            parseHex(text) ?: run {
+                toast("hex 格式不对：需偶数个十六进制字符，如 41 42")
+                return null
+            }
+        } else {
+            text.toByteArray(Charsets.UTF_8)
+        }
+        return body + newlineBytes()
+    }
+
+    private fun sendFromInput() {
+        val text = sendInput.text.toString()
+        if (text.isEmpty()) return
         if (link.state != BtLink.State.CONNECTED) {
             toast("未连接，先到连接页连接设备")
             return
         }
-        val payload = if (crlfBox.isChecked) "$text\r\n" else text
-        val bytes = payload.toByteArray(Charsets.UTF_8)
-        if (link.send(bytes)) {
-            appendLog(isTx = true, bytes = text.toByteArray(Charsets.UTF_8))
-        } else {
-            toast("发送失败")
+        val hexMode = hexSendBox.isChecked
+        val payload = buildPayload(text, hexMode) ?: return
+        pushHistory(text, hexMode)
+        sendInput.setText("")
+        sendBytes(payload)
+    }
+
+    /** Send actual bytes; TX log records exactly what was written. */
+    private fun sendBytes(bytes: ByteArray) {
+        if (link.state != BtLink.State.CONNECTED) {
+            toast("未连接，先到连接页连接设备")
+            return
+        }
+        link.send(bytes) { ok ->
+            ui.post {
+                if (ok) {
+                    txBytesTotal += bytes.size
+                    updateCounter()
+                    appendLog(isTx = true, bytes = bytes)
+                } else {
+                    toast("发送失败")
+                }
+            }
         }
     }
 
@@ -646,12 +854,103 @@ class MainActivity : Activity() {
             toast("未连接，先到连接页连接设备")
             return
         }
-        val bytes = "$cmd\r\n".toByteArray(Charsets.UTF_8)
-        if (link.send(bytes)) {
-            appendLog(isTx = true, bytes = cmd.toByteArray(Charsets.UTF_8))
-        } else {
-            toast("发送失败")
+        sendBytes("$cmd\r\n".toByteArray(Charsets.UTF_8))
+    }
+
+    // ---- pause / counter / history / loop ----
+
+    private fun togglePause() {
+        logPaused = !logPaused
+        if (!logPaused) {
+            pausedCount = 0
+            renderLog()
         }
+        updatePauseLabel()
+    }
+
+    private fun updatePauseLabel() {
+        if (!::pauseBtn.isInitialized) return
+        pauseBtn.text = if (logPaused) "继续(+$pausedCount)" else "暂停"
+    }
+
+    private fun updateCounter() {
+        if (!::counterText.isInitialized) return
+        counterText.text = "收 $rxBytesTotal · 发 $txBytesTotal"
+    }
+
+    private fun loadHistory() {
+        sendHistory.clear()
+        val raw = prefs.getString("sendHistory", null) ?: return
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                sendHistory.add(o.getString("text") to o.getBoolean("hex"))
+            }
+        } catch (e: Exception) { /* ignore corrupt history */ }
+    }
+
+    private fun pushHistory(text: String, hex: Boolean) {
+        if (sendHistory.lastOrNull() != (text to hex)) {
+            sendHistory.add(text to hex)
+            while (sendHistory.size > 30) sendHistory.removeAt(0)
+            val arr = JSONArray()
+            for ((txt, hx) in sendHistory) {
+                arr.put(org.json.JSONObject().put("text", txt).put("hex", hx))
+            }
+            prefs.edit().putString("sendHistory", arr.toString()).apply()
+        }
+        historyIndex = -1
+    }
+
+    /** dir=+1 older, -1 newer. */
+    private fun stepHistory(dir: Int) {
+        if (sendHistory.isEmpty()) {
+            toast("还没有发送历史")
+            return
+        }
+        historyIndex = when {
+            historyIndex == -1 && dir > 0 -> sendHistory.size - 1
+            else -> (historyIndex - dir).coerceIn(0, sendHistory.size - 1)
+        }
+        val (text, hex) = sendHistory[historyIndex]
+        sendInput.setText(text)
+        sendInput.setSelection(text.length)
+        hexSendBox.isChecked = hex
+    }
+
+    private fun toggleLoop() {
+        if (loopPayload != null) {
+            stopLoop()
+            return
+        }
+        if (link.state != BtLink.State.CONNECTED) {
+            toast("未连接，先到连接页连接设备")
+            return
+        }
+        val text = sendInput.text.toString()
+        if (text.isEmpty()) {
+            toast("先在输入框填要循环发送的内容")
+            return
+        }
+        val ms = loopIntervalInput.text.toString().toLongOrNull()
+        if (ms == null || ms < 50) {
+            toast("间隔至少 50ms")
+            return
+        }
+        val payload = buildPayload(text, hexSendBox.isChecked) ?: return
+        loopPayload = payload
+        loopIntervalMs = ms
+        prefs.edit().putString("loopMs", ms.toString()).apply()
+        loopBtn.text = "停止循环"
+        ui.post(loopRunnable)
+    }
+
+    private fun stopLoop() {
+        if (loopPayload == null) return
+        loopPayload = null
+        ui.removeCallbacks(loopRunnable)
+        if (::loopBtn.isInitialized) loopBtn.text = "开始循环"
     }
 
     // ============================================================ serial log
@@ -662,28 +961,42 @@ class MainActivity : Activity() {
         logEntries.add(LogEntry(System.currentTimeMillis(), isTx, bytes))
         if (logEntries.size > 2000) {
             logEntries.subList(0, logEntries.size - 2000).clear()
-            renderLog()
+            if (!logPaused) renderLog()
             return
         }
-        logText.append(formatEntry(logEntries.last()) + "\n")
-        if (autoScrollBox.isChecked) {
-            logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+        if (logPaused) {
+            pausedCount++
+            updatePauseLabel()
+            return
+        }
+        val e = logEntries.last()
+        if (logFilter == 0 || (logFilter == 1 && !e.isTx) || (logFilter == 2 && e.isTx)) {
+            logText.append(formatEntry(e) + "\n")
+            if (autoScrollBox.isChecked) {
+                logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+            }
         }
     }
 
-    private fun formatEntry(e: LogEntry): String {
-        val dir = if (e.isTx) "发" else "收"
-        val body = if (hexBox.isChecked) {
+    private fun formatBody(e: LogEntry): String =
+        if (hexBox.isChecked) {
             e.bytes.joinToString(" ") { "%02X".format(it) }
         } else {
             String(e.bytes, Charsets.UTF_8)
         }
-        return "${timeFmt.format(Date(e.timeMs))} $dir> $body"
+
+    private fun formatEntry(e: LogEntry): String {
+        val dir = if (e.isTx) "发" else "收"
+        return "${timeFmt.format(Date(e.timeMs))} $dir> ${formatBody(e)}"
     }
 
     private fun renderLog() {
         val sb = StringBuilder()
-        for (e in logEntries) sb.append(formatEntry(e)).append('\n')
+        for (e in logEntries) {
+            if (logFilter == 1 && e.isTx) continue
+            if (logFilter == 2 && !e.isTx) continue
+            sb.append(formatEntry(e)).append('\n')
+        }
         logText.text = sb.toString()
         if (autoScrollBox.isChecked) {
             logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
@@ -703,7 +1016,7 @@ class MainActivity : Activity() {
             for (e in logEntries) {
                 val dirLabel = if (e.isTx) "TX" else "RX"
                 sb.append("${timeFmt.format(Date(e.timeMs))} $dirLabel> ")
-                    .append(String(e.bytes, Charsets.UTF_8)).append('\n')
+                    .append(formatBody(e)).append('\n')
             }
             file.writeText(sb.toString(), Charsets.UTF_8)
             val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
