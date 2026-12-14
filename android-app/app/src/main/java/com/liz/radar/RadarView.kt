@@ -89,9 +89,12 @@ class RadarView(context: Context) : View(context) {
         for (frac in floatArrayOf(0.25f, 0.5f, 0.75f, 1f)) {
             val r = radius * frac
             canvas.drawArc(RectF(cx - r, cy - r, cx + r, cy + r), 180f, 180f, false, ringPaint)
-            val cm = (maxRangeCm * frac).toInt()
+            val ringLabel = if (maxRangeCm >= 1000f) {
+                val m = maxRangeCm * frac / 100f
+                if (m == m.toInt().toFloat()) "${m.toInt()}m" else "${m}m"
+            } else "${(maxRangeCm * frac).toInt()}cm"
             labelPaint.textAlign = Paint.Align.LEFT
-            canvas.drawText("${cm}cm", cx + 8f, cy - r + 30f, labelPaint)
+            canvas.drawText(ringLabel, cx + 8f, cy - r + 30f, labelPaint)
         }
         // baseline
         canvas.drawLine(cx - radius, cy, cx + radius, cy, ringPaint)

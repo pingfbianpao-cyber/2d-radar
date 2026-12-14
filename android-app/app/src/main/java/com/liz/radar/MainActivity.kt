@@ -37,6 +37,7 @@ import java.util.Date
 import java.util.Locale
 
 class MainActivity : Activity() {
+    companion object { val RANGES_CM = listOf(60, 100, 200, 400, 1000, 2000, 4000) }
 
     // ---------- palette ----------
     private val bg = Color.rgb(11, 15, 12)
@@ -238,8 +239,8 @@ class MainActivity : Activity() {
             textSize = 15f
         }
         rangeRow.addView(label)
-        rangeButtons = listOf(60, 100, 200, 400).map { cm ->
-            makeButton("${cm}cm") {
+        rangeButtons = RANGES_CM.map { cm ->
+            makeButton(if (cm < 1000) "${cm}cm" else "${cm / 100}m") {
                 radarView.maxRangeCm = cm.toFloat()
                 prefs.edit().putFloat("rangeCm", cm.toFloat()).apply()
                 highlightRangeButtons()
@@ -249,8 +250,15 @@ class MainActivity : Activity() {
                 ).apply { setMargins(dp(3), 0, dp(3), 0) }
             }
         }
-        rangeButtons.forEach { rangeRow.addView(it) }
+        rangeButtons.take(4).forEach { rangeRow.addView(it) }
         page.addView(rangeRow)
+        val rangeRow2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(8), 0, dp(8), dp(8))
+        }
+        rangeButtons.drop(4).forEach { rangeRow2.addView(it) }
+        page.addView(rangeRow2)
         highlightRangeButtons()
 
         // ---- device control panel (DX-BT04 protocol commands) ----
@@ -347,7 +355,7 @@ class MainActivity : Activity() {
     }
 
     private fun highlightRangeButtons() {
-        val ranges = listOf(60, 100, 200, 400)
+        val ranges = RANGES_CM
         rangeButtons.forEachIndexed { i, btn ->
             val active = radarView.maxRangeCm == ranges[i].toFloat()
             btn.background = rounded(if (active) Color.rgb(20, 83, 45) else panelHi)

@@ -26,6 +26,10 @@ class BtLink(
     @Volatile var deviceAddress: String = ""
         private set
 
+    @Volatile private var wantConnected = false
+    @Volatile private var generation = 0
+    private var lastAdapter: BluetoothAdapter? = null
+    private var lastDevice: BluetoothDevice? = null
     private var socket: BluetoothSocket? = null
     private var input: InputStream? = null
     private var output: OutputStream? = null
@@ -33,27 +37,56 @@ class BtLink(
 
     fun connect(adapter: BluetoothAdapter, device: BluetoothDevice) {
         disconnect(silent = true)
-        state = State.CONNECTING
+        wantConnected = true
+        lastAdapter = adapter
+        lastDevice = device
         deviceName = try { device.name ?: device.address } catch (e: SecurityException) { device.address }
         deviceAddress = device.address
-        onState(state, "正在连接 $deviceName …")
+        val gen = ++generation
+        attemptConnect(gen, attempt = 0)
+    }
+
+    /** One connect attempt; on failure/drop, auto-reconnect with backoff while wantConnected. */
+    private fun attemptConnect(gen: Int, attempt: Int) {
+        val adapter = lastAdapter ?: return
+        val device = lastDevice ?: return
+        state = State.CONNECTING
+        onState(state, if (attempt == 0) "正在连接 $deviceName …"
+                       else "连接已断开，正在重连 $deviceName（第 $attempt 次）…")
         thread(name = "bt-connect") {
+            var wasConnected = false
             try {
                 try { adapter.cancelDiscovery() } catch (e: SecurityException) { /* ignore */ }
                 val s = device.createRfcommSocketToServiceRecord(SPP_UUID)
                 s.connect()
+                if (gen != generation || !wantConnected) { try { s.close() } catch (e: Exception) {} ; return@thread }
                 socket = s
                 input = s.inputStream
                 output = s.outputStream
                 running = true
+                wasConnected = true
                 state = State.CONNECTED
                 onState(state, "已连接 $deviceName")
                 readLoop()
             } catch (e: Exception) {
-                val wasConnected = state == State.CONNECTED
-                cleanup()
+                // fall through to reconnect handling
+            }
+            if (gen != generation) return@thread
+            cleanup()
+            if (wantConnected && attempt < MAX_RECONNECT) {
+                state = State.CONNECTING
+                val delayMs = when {
+                    attempt < 1 -> 2_000L
+                    attempt < 3 -> 5_000L
+                    attempt < 6 -> 10_000L
+                    else -> 15_000L
+                }
+                onState(state, "连接已断开，${delayMs / 1000} 秒后自动重连…")
+                try { Thread.sleep(delayMs) } catch (e: InterruptedException) { return@thread }
+                if (gen == generation && wantConnected) attemptConnect(gen, attempt + 1)
+            } else {
                 state = State.DISCONNECTED
-                onState(state, if (wasConnected) "连接已断开" else "连接失败：${e.message ?: e.javaClass.simpleName}")
+                onState(state, if (wasConnected || attempt > 0) "连接已断开（自动重连已停止）" else "连接失败")
             }
         }
     }
@@ -89,9 +122,7 @@ class BtLink(
         }
         if (running) { // remote closed / read error, not a local disconnect
             running = false
-            cleanup()
-            state = State.DISCONNECTED
-            onState(state, "连接已断开")
+            // cleanup + auto-reconnect handled by attemptConnect after readLoop returns
         }
     }
 
@@ -114,6 +145,8 @@ class BtLink(
 
     fun disconnect(silent: Boolean = false) {
         val wasActive = state != State.DISCONNECTED
+        wantConnected = false
+        generation++
         running = false
         cleanup()
         state = State.DISCONNECTED
@@ -131,6 +164,7 @@ class BtLink(
 
     companion object {
         val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
+        const val MAX_RECONNECT = 20
     }
 }
 
