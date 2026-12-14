@@ -89,6 +89,7 @@ class MainActivity : Activity() {
     private var txBytesTotal = 0L
     private val rxPending = java.io.ByteArrayOutputStream()
     private var rxFlushScheduled = false
+    private var logRenderScheduled = false
     private val sendHistory = ArrayList<Pair<String, Boolean>>()
     private var historyIndex = -1
     private var loopPayload: ByteArray? = null
@@ -961,21 +962,23 @@ class MainActivity : Activity() {
         logEntries.add(LogEntry(System.currentTimeMillis(), isTx, bytes))
         if (logEntries.size > 2000) {
             logEntries.subList(0, logEntries.size - 2000).clear()
-            if (!logPaused) renderLog()
-            return
         }
         if (logPaused) {
             pausedCount++
             updatePauseLabel()
             return
         }
-        val e = logEntries.last()
-        if (logFilter == 0 || (logFilter == 1 && !e.isTx) || (logFilter == 2 && e.isTx)) {
-            logText.append(formatEntry(e) + "\n")
-            if (autoScrollBox.isChecked) {
-                logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
-            }
-        }
+        scheduleLogRender()
+    }
+
+    /** Coalesce log rendering to 4x/sec; per-frame full rebuilds jank after long runs. */
+    private fun scheduleLogRender() {
+        if (logRenderScheduled) return
+        logRenderScheduled = true
+        ui.postDelayed({
+            logRenderScheduled = false
+            if (!logPaused) renderLog()
+        }, 250)
     }
 
     private fun formatBody(e: LogEntry): String =
@@ -991,12 +994,18 @@ class MainActivity : Activity() {
     }
 
     private fun renderLog() {
-        val sb = StringBuilder()
-        for (e in logEntries) {
+        // Display only the newest 400 matching entries; all 2000 stay for saving.
+        val visible = ArrayList<LogEntry>()
+        for (i in logEntries.size - 1 downTo 0) {
+            val e = logEntries[i]
             if (logFilter == 1 && e.isTx) continue
             if (logFilter == 2 && !e.isTx) continue
-            sb.append(formatEntry(e)).append('\n')
+            visible.add(e)
+            if (visible.size >= 400) break
         }
+        visible.reverse()
+        val sb = StringBuilder()
+        for (e in visible) sb.append(formatEntry(e)).append('\n')
         logText.text = sb.toString()
         if (autoScrollBox.isChecked) {
             logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
