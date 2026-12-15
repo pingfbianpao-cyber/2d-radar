@@ -30,7 +30,7 @@ object LevelColors {
 }
 
 /**
- * 180° semicircle radar. Device angle: 0° left, 90° up, 180° right.
+ * 180° semicircle radar. Device angle: 0° right, 90° up, 180° left (mirrored to match servo).
  * Points fade out over [FADE_MS]; sweep line follows the latest angle.
  */
 class RadarView(context: Context) : View(context) {
@@ -109,8 +109,8 @@ class RadarView(context: Context) : View(context) {
 
         // sweep wedge + line
         if (sweepAngle in 0f..180f) {
-            // canvas arc angles: 180=left, 270=up, 0/360=right; device a -> 180+a
-            val start = 180f + sweepAngle - 14f
+            // canvas arc angles clockwise from right; device a -> -a, wedge trails behind
+            val start = -sweepAngle
             canvas.drawArc(arcRect, start, 14f, true, wedgePaint)
             val (x, y) = polar(cx, cy, radius, sweepAngle)
             canvas.drawLine(cx, cy, x, y, sweepPaint)
@@ -144,9 +144,9 @@ class RadarView(context: Context) : View(context) {
         if (alive) postInvalidateDelayed(33) // ~30fps while trail is fading
     }
 
-    /** Device angle -> canvas point. 0° left, 90° up, 180° right. */
+    /** Device angle -> canvas point. 0° right, 90° up, 180° left. */
     private fun polar(cx: Float, cy: Float, r: Float, deviceDeg: Float): Pair<Float, Float> {
-        val mathRad = Math.toRadians((180f - deviceDeg).toDouble())
+        val mathRad = Math.toRadians(deviceDeg.toDouble())
         return Pair(cx + r * cos(mathRad).toFloat(), cy - r * sin(mathRad).toFloat())
     }
 
