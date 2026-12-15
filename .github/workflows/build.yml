@@ -48,5 +48,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp android-app/app/build/outputs/apk/release/app-release.apk "2d-radar-${GITHUB_REF_NAME}.apk"
-          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME 蓝牙雷达" --notes "自动构建发布。量程 7 档（60/100/200/400cm + 10/20/40m），断线自动重连。下载 APK 安装即可（允许未知来源）。"
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME 蓝牙雷达" --notes "蓝牙雷达 ${GITHUB_REF_NAME}。下载附件 APK 覆盖升级即可；各版本改动见对应 Release 说明。"
           gh release upload "$GITHUB_REF_NAME" "2d-radar-${GITHUB_REF_NAME}.apk" --clobber
