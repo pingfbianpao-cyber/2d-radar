@@ -2,6 +2,8 @@
 
 STM32 激光测距扫描雷达的安卓配套 App：舵机带动激光测距模块做 0–180° 扫描，数据经蓝牙串口（SPP）发到手机，App 把（角度，距离）画成 2D 雷达图，并保留分级蜂鸣报警控制。
 
+安装包在 [Releases](https://github.com/pingfbianpao-cyber/2d-radar/releases) 里下载 APK 即可（允许未知来源）。Release 包是固定签名，每个新版本都能直接覆盖升级，不用卸载重装。
+
 <img src="docs/screenshot-radar.jpg" width="360" alt="雷达页截图：0–180° 扫描图、量程切换与控制面板">
 
 ## 硬件
@@ -15,9 +17,9 @@ STM32 激光测距扫描雷达的安卓配套 App：舵机带动激光测距模�
 
 原生 Kotlin，无第三方 UI 库，三个页面：
 
-- **雷达页**：2D 雷达扫描图（余晖轨迹、报警圈），模式切换（雷达/手动）、报警开关、手动角度滑杆
-- **串口助手页**：原始数据收发，文本/十六进制切换，发送框、指令快捷按钮、日志导出
-- **连接页**：蓝牙设备扫描与连接（SPP）
+- **雷达页**：2D 雷达扫描图（余晖轨迹、报警圈），量程 7 档分两行（60/100/200/400cm + 10/20/40m，米档圈层标注为米制），模式切换（雷达/手动）、报警开关、手动角度滑杆
+- **串口助手页**：文本和十六进制都能发（hex 支持 `41 42`、`4142`、`0x41,0x42`，格式不对拒绝发送），无换行的二进制帧也能及时显示；日志记录实际收发的字节，带暂停、收发字节计数、发送历史、定时循环发送、日志过滤、换行方式四选（无/`\r\n`/`\n`/`\r`），可编辑快捷指令，日志可保存分享。调试别的蓝牙串口设备也能用
+- **连接页**：列出手机已配对的蓝牙设备点选连接（需先在系统蓝牙里配对），断线自动重连（间隔递增、最多 20 次），手动断开不会自己连回来
 
 ## 通信协议
 
@@ -39,52 +41,18 @@ ANG:<角度度>,DIST:<距离cm,4位小数>,LEVEL:<危险等级>
 | `ALM_ON` | 开报警 |
 | `ALM_OFF` | 关报警并立即关蜂鸣器 |
 
-## 系统流程图
+## 构建与发版
 
-App 与固件交互流程。
+发版走 GitHub Actions：推代码到 main 自动构建验证，打版本标签（如 `v1.3.1`）自动构建并把 APK 挂到 Release，永久保留。签名用固定 keystore（存在仓库 Secrets 里），所以 Release 包之间可以覆盖升级。
 
-```mermaid
-flowchart TD
-    Start([开始]) --> Init[系统初始化<br/>STM32 + 安卓 App]
-    Init --> BtConn{蓝牙 SPP<br/>连接成功？}
-    BtConn -->|否| WaitConn[连接页扫描 / 重连上次设备]
-    WaitConn --> BtConn
-    BtConn -->|是| Mode{当前模式？}
-    Mode -->|雷达模式 MODE:RADAR| Scan[舵机 0–180° 逐度扫描]
-    Mode -->|手动模式 MODE:MANUAL| Manual[停在当前角度<br/>滑杆 ANG:0–180 平滑跟随]
-    Scan --> Measure[激光测距采样<br/>单次约 20–30ms]
-    Manual --> Measure
-    Measure --> Timeout{测距超时？}
-    Timeout -->|是| ErrFrame[LEVEL = ERR<br/>DIST = 40.0000 假值]
-    Timeout -->|否| Level[按距离分级<br/>SAFE / CAUTION / WARNING<br/>DANGER … CRITICAL / BLIND]
-    Level --> Alm{报警开关<br/>ALM_ON？}
-    Alm -->|是| Buzz[蜂鸣器分级报警]
-    Alm -->|否| NoBuzz[蜂鸣器关闭<br/>ALM_OFF 立即关]
-    Buzz --> Send[蓝牙发送一帧 每 100ms<br/>ANG:角度,DIST:距离,LEVEL:等级]
-    NoBuzz --> Send
-    ErrFrame --> Send
-    Send --> Parse{App 解析帧<br/>格式正确？}
-    Parse -->|否| LogOnly[仅记串口日志<br/>雷达忽略]
-    Parse -->|是| IsErr{LEVEL = ERR？}
-    IsErr -->|是| NoPlot[假值不画点<br/>读数区灰蓝显示]
-    IsErr -->|否| Plot[雷达图画点 余晖轨迹<br/>按等级着色 报警圈]
-    LogOnly --> Loop{继续运行？}
-    NoPlot --> Loop
-    Plot --> Loop
-    Loop -->|是| Mode
-    Loop -->|否| End([结束 断开蓝牙])
-```
-
-## 构建
-
-环境：JDK 17、Android SDK（platform 34、build-tools 34.0.0），minSdk 26 / targetSdk 34，AGP 8.5.2，Kotlin 1.9.24，Gradle 8.7。
+本地构建环境：JDK 17、Android SDK（platform 34、build-tools 34.0.0），minSdk 26 / targetSdk 34，AGP 8.5.2，Kotlin 1.9.24，Gradle 8.7。
 
 ```bash
 cd android-app
 ./gradlew assembleDebug
 ```
 
-产物：`app/build/outputs/apk/debug/app-debug.apk`，可直接安装（允许未知来源），覆盖安装升级。
+产物：`app/build/outputs/apk/debug/app-debug.apk`。注意本地 debug 包签名与 Release 包不同，覆盖不了已装的 Release 版，要装先卸载；日常使用直接下 Release 包即可。
 
 注：仓库未包含 `gradle/wrapper/gradle-wrapper.jar`（二进制文件）。本地装有 Gradle 时在 `android-app` 目录跑一次 `gradle wrapper --gradle-version 8.7` 即可生成；或用 Android Studio 打开工程会自动补齐。
 
