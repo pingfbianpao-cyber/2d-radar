@@ -335,13 +335,16 @@ class MainActivity : Activity() {
             ).apply { setMargins(dp(8), 0, 0, 0) }
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
-                    angleLabel.text = "手动角度 ${value}°"
+                    // Slider mirrored to physical direction: left=180°, right=0°,
+                    // matching radar sweep and servo. Label/command use device angle.
+                    val deviceAngle = 180 - value
+                    angleLabel.text = "手动角度 ${deviceAngle}°"
                     if (!fromUser) return
                     // Throttle while dragging so the 9600 link is not flooded.
                     val now = System.currentTimeMillis()
                     if (now - lastAngleSendMs >= 150) {
                         lastAngleSendMs = now
-                        sendCommand("ANG:$value")
+                        sendCommand("ANG:$deviceAngle")
                     }
                 }
 
@@ -349,7 +352,7 @@ class MainActivity : Activity() {
 
                 override fun onStopTrackingTouch(bar: SeekBar?) {
                     lastAngleSendMs = System.currentTimeMillis()
-                    sendCommand("ANG:${bar?.progress ?: 90}")
+                    sendCommand("ANG:${180 - (bar?.progress ?: 90)}")
                 }
             })
         }
